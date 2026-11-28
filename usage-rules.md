@@ -47,11 +47,14 @@ Use `--threshold low|medium|high` to filter the report by confidence.
 There are two mechanisms and they are not interchangeable.
 
 **`# sobelow_skip` comments** mark a *specific function* or a *specific Phoenix
-router pipeline*. The comment must sit immediately above the `def` or `pipeline`
-it applies to.
+router pipeline*. Place the comment above the `def` or `defp`. The function's
+`@doc`, `@impl`, `@deprecated`, and matching `@spec` annotations may appear
+between the comment and the definition. For a pipeline, place the comment
+immediately above `pipeline`.
 
 ```elixir
 # sobelow_skip ["Traversal.SendFile", "XSS.Raw"]
+@spec download(Plug.Conn.t(), map()) :: Plug.Conn.t()
 def download(conn, params) do
   ...
 end
@@ -169,7 +172,7 @@ Other useful flags:
   on stderr. SARIF includes file failures in invocation notifications.
 - `--summary` — print file counts on stderr without changing JSON findings.
   Counts cover discovered source/template files and selected configuration
-  paths. `scanned` means successfully parsed; `pending` means discovered but
+  paths. `scanned` means successfully parsed; `unselected` means discovered but
   not parsed by an enabled check. Metadata reads such as dependency mixfiles
   are cached but are not counted as scanned project source.
 - `--no-router` — for a project with no Phoenix router, such as a plain Elixir
@@ -183,10 +186,35 @@ Other useful flags:
 
 ## What it will and will not find
 
-Sobelow flags patterns, not proven exploits. It has no cross-function taint
-tracking: it decides confidence from the parameters of the *enclosing* function
-only. A value laundered through a helper will usually come back as low confidence
-or not at all.
+Sobelow flags patterns for review. It grades confidence using the enclosing
+function. Run `mix sobelow --verbose` (or `-v`) to see a possible source-to-sink
+path above the code snippet when one is available. Each step shows its location
+relative to the scan root and what happened to the value. SARIF includes the
+same paths in `codeFlows` for the following findings.
+
+- A controller `XSS.Raw` result links the render assignment to each matching
+  `raw` expression in the selected EEx or HEEx template.
+- `Traversal.FileModule` and `Traversal.SendFile` trace request data to the
+  checked path argument. `SQL.Query` and `SQL.Stream` trace it to the SQL text
+  argument. A request value used only as a bound SQL parameter contributes
+  no path to the query text.
+- A LiveView `XSS.Raw` result can link the payload of `handle_event/3` to
+  `assign/3` on the returned socket and then to the matching `@assign` in
+  `raw`. Sobelow recognizes inline `render/1` functions that return a HEEx
+  sigil directly and conventionally named, colocated `.html.heex` templates.
+
+The analysis starts at public two-argument controller functions and LiveView
+event handlers. It follows assignments and rebindings, literal map keys, tuple
+positions, and branches in `case`, `with`, `if`, and `unless`. Calls and pipes
+can cross files through a statically resolved public function. Local private
+helpers are supported too. Return values carry evidence back to the caller.
+
+Each checked argument shows the first supported path in source order. Dynamic
+dispatch, ambiguous helper clauses, and paths beyond the analysis limits can
+leave a finding without a trace. Guards and unknown branch conditions can
+leave several alternatives open. A trace describes a possible flow. When
+reviewing a controller path, check that the entry point is routed and that the
+branches shown can run together. The finding keeps its confidence and fingerprint.
 
 It also does not check dependencies for known CVEs in general — the `Vuln.*` checks
 cover a small fixed set of historical advisories by reading installed dependency

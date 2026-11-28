@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+  * Restore function-level `# sobelow_skip` comments above `@doc`, `@impl`,
+    `@deprecated`, and matching `@spec` annotations. Previously suppressed
+    findings could reappear under `--skip` and cause CI to exit with a failure.
+  * `mix sobelow --verbose` displays each available source-to-sink path above
+    the highlighted code snippet, with a file and location for each step.
+  * SARIF file traversal and SQL query/stream findings can trace request data
+    through assignments, helper arguments and returns, and statically resolved
+    project modules. The analysis tracks map fields, tuple positions and
+    branches to the checked path or SQL text argument.
+  * SARIF XSS findings link controller render assignments to matching `raw`
+    calls in templates. LiveView findings can also trace an event payload
+    through an assign on the returned socket to its use in inline or colocated HEEx.
+
 ## v0.19.0
 
 New checks and expanded ZIP callback analysis can produce additional findings and

@@ -17,6 +17,10 @@ defmodule Sobelow.XSS.Raw do
   @uid 30
   @finding_type "XSS.Raw: XSS"
 
+  alias Sobelow.Parse.Calls
+  alias Sobelow.Parse.Flow.LiveView
+  alias Sobelow.Parse.Metadata
+
   use Sobelow.Finding
 
   def run(fun, meta_file, _, nil) do
@@ -29,14 +33,21 @@ defmodule Sobelow.XSS.Raw do
     {vars, _, {fun_name, line_no}} = parse_render_def(fun)
     filename = meta_file.filename
 
+    base = %Finding{
+      type: @finding_type,
+      filename: filename,
+      fun_source: fun,
+      fun_name: fun_name,
+      fun_line_no: line_no
+    }
+
     paths =
       Enum.flat_map(vars, fn {_finding, {template, _refs, _vars}} ->
         template_paths(filename, controller, template_name(template))
       end)
 
-    # Take one snapshot per function, containing only its possible templates.
-    # Earlier renders can delete raw entries; later renders in this function
-    # must still see the snapshot used by the historical correlation logic.
+    # Every render sees the same prepared evidence. Consuming raw expressions
+    # here would make later correlations depend on worker order and filtering.
     templates = if paths == [], do: %{}, else: Sobelow.MetaLog.get_templates(paths)
 
     Enum.each(vars, fn {finding, {template, ref_vars, vars}} ->
@@ -45,38 +56,65 @@ defmodule Sobelow.XSS.Raw do
       {raw_funs, template_path} = get_rf_tp(templates, filename, controller, template)
 
       if raw_funs do
-        raw_vals = Parse.get_template_vars(raw_funs.raw)
-
-        Enum.each(ref_vars, fn var ->
-          var = "@#{var}"
-
-          if Enum.member?(raw_vals, var) do
-            Sobelow.MetaLog.delete_raw(var, template_path)
-            t_name = String.replace_prefix(Path.expand(template_path, ""), "/", "")
-            add_finding(t_name, line_no, filename, fun_name, fun, var, :high, finding)
-          end
-        end)
-
-        Enum.each(vars, fn var ->
-          var = "@#{var}"
-
-          if Enum.member?(raw_vals, var) do
-            Sobelow.MetaLog.delete_raw(var, template_path)
-            t_name = String.replace_prefix(Path.expand(template_path, ""), "/", "")
-            add_finding(t_name, line_no, filename, fun_name, fun, var, :medium, finding)
-          end
-        end)
+        uses = Enum.group_by(Parse.template_raw_uses(raw_funs.raw), &elem(&1, 0), &elem(&1, 1))
+        assigns = Enum.map(ref_vars, &{&1, :high}) ++ Enum.map(vars, &{&1, :medium})
+        report_assigns(assigns, uses, template_path, finding, base)
       end
     end)
   end
 
+  defp report_assigns(assigns, uses, template, render, base) do
+    Enum.each(assigns, fn {name, confidence} ->
+      var = "@#{name}"
+
+      if calls = Map.get(uses, var) do
+        finding = %{
+          base
+          | vuln_source: render,
+            vuln_variable: var,
+            vuln_line_no: Parse.get_fun_line(render),
+            vuln_col_no: Parse.get_fun_column(render),
+            confidence: confidence,
+            code_flows: template_flows(base.filename, render, template, calls, var)
+        }
+
+        add_finding(Finding.fetch_fingerprint(finding), template)
+      end
+    end)
+  end
+
+  defp template_flows(filename, render, template, calls, var) do
+    if Sobelow.code_flows?() do
+      source =
+        Finding.flow_location(filename, render, "Render passes the #{var} assign to the template")
+
+      calls
+      |> Enum.map(&Finding.flow_location(template, &1, "raw outputs #{var}"))
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.map(&[source, &1])
+    else
+      []
+    end
+  end
+
   defp run_direct(fun, meta_file) do
     confidence = if !meta_file.controller?, do: :low
+    inline = Parse.get_heex_raw_funs(fun, Map.get(meta_file, :file_path, meta_file.filename))
+
+    {raw, assigns} =
+      if is_list(fun) do
+        {fun, Map.get(meta_file, :live_assigns, [])}
+      else
+        {inline,
+         Map.get(Map.get(meta_file, :live_renders, %{}), Metadata.definition_key(fun), [])}
+      end
 
     Finding.init(@finding_type, meta_file.filename, confidence)
     |> Finding.multi_from_def(
       fun,
-      parse_raw_def(fun, Map.get(meta_file, :file_path, meta_file.filename))
+      raw_findings(fun, inline),
+      LiveView.raw_flows(raw, assigns, meta_file.filename)
     )
     |> Enum.each(&Print.add_finding(&1))
   end
@@ -112,7 +150,7 @@ defmodule Sobelow.XSS.Raw do
     pipefuns =
       Parse.get_pipe_funs(fun)
       |> Enum.map(fn {_, _, opts} -> Enum.at(opts, 1) end)
-      |> Enum.flat_map(&Parse.get_funs_of_type(&1, :render))
+      |> Enum.flat_map(&Calls.get_piped_funs_of_type(&1, :render))
 
     pipevars =
       pipefuns
@@ -127,12 +165,14 @@ defmodule Sobelow.XSS.Raw do
   end
 
   def parse_raw_def(fun, file \\ "inline HEEx") do
+    raw_findings(fun, Parse.get_heex_raw_funs(fun, file))
+  end
+
+  defp raw_findings(fun, inline) do
     {vars, params, declaration} = Parse.get_fun_vars_and_meta(fun, 0, :raw, :HTML)
 
     inline_vars =
-      fun
-      |> Parse.get_heex_raw_funs(file)
-      |> Enum.flat_map(fn raw ->
+      Enum.flat_map(inline, fn raw ->
         {raw_vars, _, _} = Parse.get_fun_vars_and_meta([raw], 0, :raw, :HTML)
         raw_vars
       end)
@@ -140,19 +180,8 @@ defmodule Sobelow.XSS.Raw do
     {vars ++ inline_vars, params, declaration}
   end
 
-  defp add_finding(t_name, line_no, filename, fun_name, fun, var, severity, finding) do
-    finding =
-      %Finding{
-        type: @finding_type,
-        filename: filename,
-        fun_source: fun,
-        vuln_source: finding,
-        vuln_variable: var,
-        vuln_line_no: Parse.get_fun_line(finding),
-        vuln_col_no: Parse.get_fun_column(finding),
-        confidence: severity
-      }
-      |> Finding.fetch_fingerprint()
+  defp add_finding(finding, template) do
+    t_name = Utils.normalize_path(template)
 
     case Sobelow.format() do
       "json" ->
@@ -168,10 +197,10 @@ defmodule Sobelow.XSS.Raw do
 
       "txt" ->
         Sobelow.log_finding(finding, [
-          Print.finding_file_name(filename),
+          Print.finding_file_name(finding.filename),
           Print.finding_line(finding.vuln_source),
-          Print.finding_fun_metadata(fun_name, line_no),
-          "Template: #{t_name} - #{var}"
+          Print.finding_fun_metadata(finding.fun_name, finding.fun_line_no),
+          "Template: #{t_name} - #{finding.vuln_variable}"
         ])
 
       "compact" ->
